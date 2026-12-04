@@ -1,4 +1,4 @@
-import sys, json, time, uuid, os, requests, urllib3
+import sys, json, time, uuid, os, requests, urllib3, threading, datetime
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
@@ -12,11 +12,15 @@ MQTT_HOST = os.getenv("MQTT_HOST", "core-mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
 MQTT_USER = os.getenv("MQTT_USER")
 MQTT_PASS = os.getenv("MQTT_PASSWORD")
+ELEMENT_WATTS = int(os.getenv("ELEMENT_WATTS", "3000"))
+AVAIL_TOPIC = "thermowatt/bridge/availability"
+FAILS_BEFORE_OFFLINE = 3
+REFRESH_MIN_GAP = 60  # seconds between manual refreshes
 
 class MyThermowattBridge:
     API_KEY = "YVjArWssxKH631jv1dnnWOTr6gijsSAGz7rQJ4hJoUNRffxYvbQaMbePBEZalena"
     BASE_URL = "https://myapp-connectivity.com/api/v1"
-    POLL_INTERVAL = 20  # seconds (matches their TimeBeforeNextRefresh)
+    POLL_INTERVAL = max(60, int(os.getenv("POLL_INTERVAL", "300")))  # seconds; cloud has a daily request quota
     STATUS_LOG_INTERVAL = 300  # 5 minutes
 
     def __init__(self):
@@ -33,6 +37,16 @@ class MyThermowattBridge:
         self.last_status_log_time = time.time()
         self.rate_limit_backoff = 0  # 0 = no backoff, 1 = 20s, 2 = 40s, 3+ = 60s
         self.current_poll_interval = self.POLL_INTERVAL
+        # Extra state
+        self.wake = threading.Event()
+        self.last_refresh = 0
+        self.consecutive_failures = 0
+        self.available = None
+        self.req_day = datetime.date.today().isoformat()
+        self.req_count = 0
+        self.dev_state = {}  # serial -> {'t': last poll time, 'heating': bool}
+        # MQTT last will: entities go unavailable if the bridge dies
+        self.mqtt_client.will_set(AVAIL_TOPIC, 'offline', retain=True)
 
     def _load_config(self):
         if os.path.exists(CONFIG_FILE):
@@ -66,6 +80,12 @@ class MyThermowattBridge:
             "lang": "en"
         })
 
+    def _count_request(self):
+        today = datetime.date.today().isoformat()
+        if today != self.req_day:
+            self.req_day, self.req_count = today, 0
+        self.req_count += 1
+
     def _update_auth(self, access, refresh):
         self.config.update({"access_token": access, "refresh_token": refresh})
         self.session.headers["Authorization"] = f"Bearer {access}"
@@ -77,6 +97,7 @@ class MyThermowattBridge:
         self.session.headers["x-api-key"] = self.API_KEY
         
         payload = {"username": EMAIL, "password": PASSWORD, "device_id": self.config["device_uuid"]}
+        self._count_request()
         r = self.session.post(f"{self.BASE_URL}/login", json=payload, verify=False)
         r.raise_for_status()
         res = r.json()['result']
@@ -88,6 +109,7 @@ class MyThermowattBridge:
         self.session.headers["x-api-key"] = self.API_KEY
         
         payload = {"username": EMAIL, "refreshToken": self.config["refresh_token"]}
+        self._count_request()
         r = self.session.post(f"{self.BASE_URL}/refresh", json=payload, verify=False)
         if r.status_code == 200:
             res = r.json()['result']
@@ -103,6 +125,7 @@ class MyThermowattBridge:
         if serial:
             self.session.headers["seriale"] = serial
         
+        self._count_request()
         resp = self.session.request(method, url, verify=False, **kwargs)
         
         # Handle 401 - try refresh
@@ -112,6 +135,7 @@ class MyThermowattBridge:
                 self._reset_headers()
                 if serial:
                     self.session.headers["seriale"] = serial
+                self._count_request()
                 resp = self.session.request(method, url, verify=False, **kwargs)
         
         return resp
@@ -123,8 +147,9 @@ class MyThermowattBridge:
             "unique_id": f"thermowatt_{serial}_v314",
             "name": f"Boiler {name}",
             "temp_unit": "C", 
-            "min_temp": 20, 
-            "max_temp": 75,
+            "min_temp": 50,
+            "max_temp": 70,
+            "availability_topic": AVAIL_TOPIC,
             "optimistic": True,  
             "current_temperature_topic": f"P/{serial}/STATUS",
             "current_temperature_template": "{{ value_json.result.T_Avg | default(0) | float }}",
@@ -138,7 +163,7 @@ class MyThermowattBridge:
                 "{% elif cmd == 3 %}Eco"
                 "{% elif cmd == 17 %}Auto"
                 "{% elif cmd == 65 %}Holiday"
-                "{% elif cmd == 16 %}off"
+                "{% elif cmd == 16 %}Off"
                 "{% else %}Off{% endif %}" 
             ),
             "mode_command_topic": f"P/{serial}/CMD/MODE",
@@ -155,8 +180,9 @@ class MyThermowattBridge:
             "unique_id": f"thermowatt_{serial}_heating",
             "name": f"Boiler {name} Heating",
             "state_topic": f"P/{serial}/STATUS",
-            "value_template": "{{ (value_json.result.WaterHeaterSts | default(0) | int) & 1 != 0 }}",
+            "value_template": "{{ 'true' if (value_json.result.WaterHeaterSts | int(0)) % 2 == 1 else 'false' }}",
             "device_class": "heat",
+            "availability_topic": AVAIL_TOPIC,
             "payload_on": "true",
             "payload_off": "false",
             "icon": "mdi:fire",
@@ -167,6 +193,62 @@ class MyThermowattBridge:
             }
         }
         self.mqtt_client.publish(heating_topic, json.dumps(heating_payload), retain=True)
+        self._publish_extra_discovery(serial, name)
+
+    def _publish_extra_discovery(self, serial, name):
+        device = {"identifiers": [f"tw_{serial}"], "manufacturer": "Thermowatt", "name": name}
+        bridge_topic = f"P/{serial}/BRIDGE"
+        sensors = {
+            "power": {"name": f"Boiler {name} Power", "state_topic": bridge_topic,
+                      "value_template": "{{ value_json.power_w }}", "unit_of_measurement": "W",
+                      "device_class": "power", "state_class": "measurement"},
+            "energy": {"name": f"Boiler {name} Energy", "state_topic": bridge_topic,
+                       "value_template": "{{ value_json.energy_kwh }}", "unit_of_measurement": "kWh",
+                       "device_class": "energy", "state_class": "total_increasing",
+                       "suggested_display_precision": 2},
+            "tank_temperature": {"name": f"Boiler {name} Tank temperature", "state_topic": f"P/{serial}/STATUS",
+                       "value_template": "{{ value_json.result.T_Avg | float(0) }}", "unit_of_measurement": "°C",
+                       "device_class": "temperature", "state_class": "measurement"},
+            "api_requests_today": {"name": f"Boiler {name} API requests today", "state_topic": bridge_topic,
+                       "value_template": "{{ value_json.requests_today }}", "state_class": "total_increasing",
+                       "entity_category": "diagnostic", "icon": "mdi:cloud-sync"},
+        }
+        for key, cfg in sensors.items():
+            cfg.update({"unique_id": f"thermowatt_{serial}_{key}", "device": device})
+            if key != "api_requests_today":
+                cfg["availability_topic"] = AVAIL_TOPIC
+            self.mqtt_client.publish(f"homeassistant/sensor/{serial}/{key}/config", json.dumps(cfg), retain=True)
+        button = {"name": f"Boiler {name} Refresh", "unique_id": f"thermowatt_{serial}_refresh",
+                  "command_topic": f"P/{serial}/CMD/REFRESH", "payload_press": "PRESS",
+                  "icon": "mdi:refresh", "device": device}
+        self.mqtt_client.publish(f"homeassistant/button/{serial}/refresh/config", json.dumps(button), retain=True)
+
+    def _set_available(self, ok):
+        if ok != self.available:
+            self.available = ok
+            self.mqtt_client.publish(AVAIL_TOPIC, 'online' if ok else 'offline', retain=True)
+
+    def _update_energy(self, serial, heating):
+        """Trapezoid estimate: element is either fully on (ELEMENT_WATTS) or off."""
+        now = time.time()
+        dev = self.config['devices'].setdefault(serial, {})
+        prev = self.dev_state.get(serial)
+        if prev is not None:
+            # cap the gap so a long outage can't add a huge made-up chunk
+            dt = min(now - prev['t'], self.current_poll_interval + 60)
+            on_fraction = (int(prev['heating']) + int(heating)) / 2
+            dev['energy_kwh'] = dev.get('energy_kwh', 0.0) + ELEMENT_WATTS * on_fraction * dt / 3_600_000
+        self.dev_state[serial] = {'t': now, 'heating': heating}
+        self._publish_bridge(serial)
+
+    def _publish_bridge(self, serial):
+        dev = self.config['devices'].get(serial, {})
+        heating = self.dev_state.get(serial, {}).get('heating', False)
+        self.mqtt_client.publish(f"P/{serial}/BRIDGE", json.dumps({
+            "power_w": ELEMENT_WATTS if heating else 0,
+            "energy_kwh": round(dev.get('energy_kwh', 0.0), 4),
+            "requests_today": self.req_count,
+        }), retain=True)
 
     def on_mqtt_message(self, client, userdata, msg):
         """Local HA -> REST API (Commands)"""
@@ -182,6 +264,15 @@ class MyThermowattBridge:
                 print(f"⚠️  Unknown device serial: {sn}")
                 return
             
+            if f"P/{sn}/CMD/REFRESH" in msg.topic:
+                if time.time() - self.last_refresh >= REFRESH_MIN_GAP:
+                    self.last_refresh = time.time()
+                    print(f"[CMD] Manual refresh requested for {sn}")
+                    self.wake.set()
+                else:
+                    print("[CMD] Refresh ignored (pressed again within 60s)")
+                return
+
             current_fav = device_config.get("last_setpoint", 60)
 
             if f"P/{sn}/CMD/TEMP" in msg.topic:
@@ -249,6 +340,7 @@ class MyThermowattBridge:
                     water_heater_sts = int(status_data['result'].get('WaterHeaterSts', 0))
                     # Heating is active if bit 0 is set (matches manufacturer's app logic)
                     status_data['result']['heating'] = (water_heater_sts & 1) != 0
+                    self._update_energy(serial, status_data['result']['heating'])
                 
                 # Publish to MQTT with computed field
                 self.mqtt_client.publish(f"P/{serial}/STATUS", json.dumps(status_data), retain=True)
@@ -345,22 +437,23 @@ class MyThermowattBridge:
                     
                     if success:
                         self.success_count += 1
+                        self.consecutive_failures = 0
+                        self._set_available(True)
                         # Reset backoff on success
                         if self.rate_limit_backoff > 0:
                             self.rate_limit_backoff = 0
                             self.current_poll_interval = self.POLL_INTERVAL
                     else:
                         self.error_count += 1
+                        self.consecutive_failures += 1
+                        if self.consecutive_failures >= FAILS_BEFORE_OFFLINE:
+                            self._set_available(False)
                         if status_code == 429:
                             # Rate limited - implement exponential backoff
                             rate_limited = True
                             self.rate_limit_backoff += 1
-                            if self.rate_limit_backoff == 1:
-                                self.current_poll_interval = 20
-                            elif self.rate_limit_backoff == 2:
-                                self.current_poll_interval = 40
-                            else:
-                                self.current_poll_interval = 60  # Stick with 60s
+                            # Daily quota hit: back off hard (double each time, up to 1 hour)
+                            self.current_poll_interval = min(3600, max(self.POLL_INTERVAL, self.current_poll_interval) * 2)
                             print(f"[RATE LIMIT] 429 received, backing off to {self.current_poll_interval}s interval")
                             break  # Exit device loop, will sleep below
                         elif status_code is not None:
@@ -374,8 +467,10 @@ class MyThermowattBridge:
                 # Log status summary every 5 minutes
                 self.log_status_summary()
                 
-                # Sleep for current interval (may be increased due to rate limiting)
-                time.sleep(self.current_poll_interval)
+                self._save_config()  # persists the energy total
+                # Sleep for current interval; a Refresh button press wakes us early
+                self.wake.wait(self.current_poll_interval)
+                self.wake.clear()
                 
             except KeyboardInterrupt:
                 print("Stopping...")

@@ -4,6 +4,8 @@ set -e
 
 EMAIL=$(bashio::config 'email')
 PASSWORD=$(bashio::config 'password')
+export POLL_INTERVAL="$(bashio::config 'poll_interval')"
+export ELEMENT_WATTS="$(bashio::config 'element_watts')"
 
 export MQTT_HOST
 export MQTT_PORT

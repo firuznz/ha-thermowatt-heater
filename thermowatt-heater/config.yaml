@@ -1,6 +1,6 @@
 name: "Thermowatt Smart Boiler"
 description: "Cloud-to-Local bridge for Thermowatt / Ariston water heaters."
-version: "1.3.0"
+version: "1.4.0"
 slug: "thermowatt_boiler"
 arch:
   - aarch64
@@ -10,9 +10,13 @@ init: false
 options:
   email: ""
   password: ""
+  poll_interval: 300
+  element_watts: 3000
 schema:
   email: str
   password: password
+  poll_interval: int(60,3600)
+  element_watts: int(500,6000)
 mqtt: true
 services:
   - mqtt:need
