@@ -1,12 +1,13 @@
-import sys, json, time, uuid, os, requests, urllib3, threading, datetime
+import sys, json, time, uuid, os, requests, threading, datetime
+from zoneinfo import ZoneInfo
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
 # --- CONFIGURATION ---
-EMAIL = sys.argv[1] if len(sys.argv) > 1 else None
-PASSWORD = sys.argv[2] if len(sys.argv) > 2 else None
+# Credentials come from the environment (run.sh) so they don't show up in the process list.
+# argv is still accepted for running the script by hand.
+EMAIL = os.getenv("TW_EMAIL") or (sys.argv[1] if len(sys.argv) > 1 else None)
+PASSWORD = os.getenv("TW_PASSWORD") or (sys.argv[2] if len(sys.argv) > 2 else None)
 CONFIG_FILE = "/data/thermowatt_config.json" if os.path.exists("/data") else "thermowatt_config.json"
 MQTT_HOST = os.getenv("MQTT_HOST", "core-mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
@@ -16,7 +17,15 @@ ELEMENT_WATTS = int(os.getenv("ELEMENT_WATTS", "3000"))
 AVAIL_TOPIC = "thermowatt/bridge/availability"
 FAILS_BEFORE_OFFLINE = 3
 REFRESH_MIN_GAP = 60  # seconds between manual refreshes
+KNOWN_CMDS = {"9": "Manual", "3": "Eco", "17": "Auto", "65": "Holiday", "16": "Off"}
 
+
+def _today():
+    """Local date for the daily request counter. HA passes its time zone to add-ons as TZ."""
+    try:
+        return datetime.datetime.now(ZoneInfo(os.getenv("TZ") or "UTC")).date().isoformat()
+    except Exception:
+        return datetime.date.today().isoformat()
 class MyThermowattBridge:
     API_KEY = "YVjArWssxKH631jv1dnnWOTr6gijsSAGz7rQJ4hJoUNRffxYvbQaMbePBEZalena"
     BASE_URL = "https://myapp-connectivity.com/api/v1"
@@ -42,9 +51,14 @@ class MyThermowattBridge:
         self.last_refresh = 0
         self.consecutive_failures = 0
         self.available = None
-        self.req_day = datetime.date.today().isoformat()
-        self.req_count = 0
+        # Daily request counter survives restarts (kept in the config file)
+        self.req_day = self.config.get("req_day") or _today()
+        self.req_count = self.config.get("req_count", 0) if self.req_day == _today() else 0
         self.dev_state = {}  # serial -> {'t': last poll time, 'heating': bool}
+        self.unknown_cmds = set()  # mode codes already warned about
+        # The polling loop and MQTT commands (paho's thread) share one HTTP session whose
+        # headers are rewritten on every request - only one request at a time
+        self.lock = threading.RLock()
         # MQTT last will: entities go unavailable if the bridge dies
         self.mqtt_client.will_set(AVAIL_TOPIC, 'offline', retain=True)
 
@@ -58,6 +72,7 @@ class MyThermowattBridge:
         return {"device_uuid": str(uuid.uuid4()), "access_token": None, "refresh_token": None, "devices": {}}
 
     def _save_config(self):
+        self.config["req_day"], self.config["req_count"] = self.req_day, self.req_count
         with open(CONFIG_FILE, 'w') as f: json.dump(self.config, f)
 
     def _reset_headers(self):
@@ -81,7 +96,7 @@ class MyThermowattBridge:
         })
 
     def _count_request(self):
-        today = datetime.date.today().isoformat()
+        today = _today()
         if today != self.req_day:
             self.req_day, self.req_count = today, 0
         self.req_count += 1
@@ -91,54 +106,73 @@ class MyThermowattBridge:
         self.session.headers["Authorization"] = f"Bearer {access}"
         self._save_config()
 
+    # TLS certificates are verified (requests' default). The API's certificate is a normal
+    # Amazon-issued one; turning verification off would expose the login to anyone on the path.
+    HTTP_TIMEOUT = 30  # seconds - a hung request must not freeze polling (and hold the lock)
+
     def login(self):
         """Login using the SAME session instance to preserve cookies"""
-        self._reset_headers()
-        self.session.headers["x-api-key"] = self.API_KEY
-        
-        payload = {"username": EMAIL, "password": PASSWORD, "device_id": self.config["device_uuid"]}
-        self._count_request()
-        r = self.session.post(f"{self.BASE_URL}/login", json=payload, verify=False)
-        r.raise_for_status()
-        res = r.json()['result']
-        self._update_auth(res['accessToken'], res['refreshToken'])
+        with self.lock:
+            self._reset_headers()
+            self.session.headers["x-api-key"] = self.API_KEY
+
+            payload = {"username": EMAIL, "password": PASSWORD, "device_id": self.config["device_uuid"]}
+            self._count_request()
+            r = self.session.post(f"{self.BASE_URL}/login", json=payload, timeout=self.HTTP_TIMEOUT)
+            r.raise_for_status()
+            res = r.json()['result']
+            self._update_auth(res['accessToken'], res['refreshToken'])
 
     def refresh_session(self):
         """Refresh token using the SAME session instance"""
-        self._reset_headers()
-        self.session.headers["x-api-key"] = self.API_KEY
-        
-        payload = {"username": EMAIL, "refreshToken": self.config["refresh_token"]}
-        self._count_request()
-        r = self.session.post(f"{self.BASE_URL}/refresh", json=payload, verify=False)
-        if r.status_code == 200:
-            res = r.json()['result']
-            self._update_auth(res['accessToken'], res['refreshToken'])
-            return True
-        return False
+        with self.lock:
+            self._reset_headers()
+            self.session.headers["x-api-key"] = self.API_KEY
+
+            payload = {"username": EMAIL, "refreshToken": self.config["refresh_token"]}
+            self._count_request()
+            r = self.session.post(f"{self.BASE_URL}/refresh", json=payload, timeout=self.HTTP_TIMEOUT)
+            if r.status_code == 200:
+                res = r.json()['result']
+                self._update_auth(res['accessToken'], res['refreshToken'])
+                return True
+            return False
 
     def request(self, method, endpoint, serial=None, **kwargs):
         """Make request using the SAME session instance - preserves cookies"""
-        self._reset_headers()
-        
-        url = f"{self.BASE_URL}{endpoint}"
-        if serial:
-            self.session.headers["seriale"] = serial
-        
-        self._count_request()
-        resp = self.session.request(method, url, verify=False, **kwargs)
-        
-        # Handle 401 - try refresh
-        if resp.status_code == 401:
-            if self.refresh_session():
-                # Retry with refreshed token
-                self._reset_headers()
-                if serial:
-                    self.session.headers["seriale"] = serial
-                self._count_request()
-                resp = self.session.request(method, url, verify=False, **kwargs)
-        
-        return resp
+        with self.lock:
+            self._reset_headers()
+
+            url = f"{self.BASE_URL}{endpoint}"
+            if serial:
+                self.session.headers["seriale"] = serial
+
+            self._count_request()
+            resp = self.session.request(method, url, timeout=self.HTTP_TIMEOUT, **kwargs)
+
+            # Handle 401 - try refresh
+            if resp.status_code == 401:
+                if self.refresh_session():
+                    # Retry with refreshed token
+                    self._reset_headers()
+                    if serial:
+                        self.session.headers["seriale"] = serial
+                    self._count_request()
+                    resp = self.session.request(method, url, timeout=self.HTTP_TIMEOUT, **kwargs)
+
+            return resp
+
+    def command(self, method, endpoint, serial, **kwargs):
+        """Send a command and say whether the cloud accepted it (2xx)."""
+        try:
+            resp = self.request(method, endpoint, serial=serial, **kwargs)
+        except requests.RequestException as e:
+            print(f"[CMD] {endpoint} failed for {serial}: {e}")
+            return False
+        if resp.ok:
+            return True
+        print(f"[CMD] {endpoint} rejected for {serial}: HTTP {resp.status_code} {resp.text[:200]}")
+        return False
 
     def publish_discovery(self, serial, name):
         # Water Heater entity
@@ -164,7 +198,9 @@ class MyThermowattBridge:
                 "{% elif cmd == 17 %}Auto"
                 "{% elif cmd == 65 %}Holiday"
                 "{% elif cmd == 16 %}Off"
-                "{% else %}Off{% endif %}" 
+                # Unknown code: not one of `modes`, so HA keeps the last mode and logs it,
+                # instead of claiming "Off". The bridge log names the code too.
+                "{% else %}Unknown ({{ cmd }}){% endif %}"
             ),
             "mode_command_topic": f"P/{serial}/CMD/MODE",
             "modes": ["Off", "Eco", "Manual", "Auto", "Holiday"],
@@ -218,6 +254,16 @@ class MyThermowattBridge:
             if key != "api_requests_today":
                 cfg["availability_topic"] = AVAIL_TOPIC
             self.mqtt_client.publish(f"homeassistant/sensor/{serial}/{key}/config", json.dumps(cfg), retain=True)
+        # On when the heater reports any error code; the codes are its attributes
+        problem = {"name": f"Boiler {name} Problem", "unique_id": f"thermowatt_{serial}_problem",
+                   "state_topic": f"P/{serial}/STATUS", "device_class": "problem",
+                   "value_template": "{{ 'ON' if (value_json.result.VolatileErrors | int(0)) != 0 "
+                                     "or (value_json.result.NonVolatileErrors | int(0)) != 0 else 'OFF' }}",
+                   "json_attributes_topic": f"P/{serial}/STATUS",
+                   "json_attributes_template": "{{ {'volatile_errors': value_json.result.VolatileErrors, "
+                                               "'non_volatile_errors': value_json.result.NonVolatileErrors} | tojson }}",
+                   "availability_topic": AVAIL_TOPIC, "entity_category": "diagnostic", "device": device}
+        self.mqtt_client.publish(f"homeassistant/binary_sensor/{serial}/problem/config", json.dumps(problem), retain=True)
         button = {"name": f"Boiler {name} Refresh", "unique_id": f"thermowatt_{serial}_refresh",
                   "command_topic": f"P/{serial}/CMD/REFRESH", "payload_press": "PRESS",
                   "icon": "mdi:refresh", "device": device}
@@ -274,39 +320,42 @@ class MyThermowattBridge:
                 return
 
             current_fav = device_config.get("last_setpoint", 60)
+            plain = {"headers": {"Content-Type": "text/plain"}, "data": ""}
 
+            # Each command: (endpoint, request kwargs, status fields to show straight away).
+            # HA is only updated if the cloud accepted the command; otherwise it re-polls,
+            # so HA shows the real state instead of the one that was asked for.
             if f"P/{sn}/CMD/TEMP" in msg.topic:
                 temp = int(float(payload))
                 print(f"[CMD] Setting Temperature to {temp}C for {sn}...")
-                self.request("POST", "/manual", serial=sn, json={"T_SetPoint": temp})
-                device_config["last_setpoint"] = temp
-                self.config['devices'][sn] = device_config
-                self._inject_fake_status(sn, {"T_SetPoint": str(temp)})
-            
+                cmd = ("/manual", {"json": {"T_SetPoint": temp}}, {"T_SetPoint": str(temp)})
             elif f"P/{sn}/CMD/MODE" in msg.topic:
                 print(f"[CMD] Setting Mode to {payload} for {sn}...")
-                
-                if payload == "Manual":
-                    self.request("POST", "/manual", serial=sn, json={"T_SetPoint": current_fav})
-                    self._inject_fake_status(sn, {"Cmd": "9", "T_SetPoint": str(current_fav)})
-                elif payload == "Eco":
-                    self.request("POST", "/eco", serial=sn, headers={"Content-Type": "text/plain"}, data="")
-                    self._inject_fake_status(sn, {"Cmd": "3"})
-                elif payload == "Auto":
-                    self.request("POST", "/auto", serial=sn, headers={"Content-Type": "text/plain"}, data="")
-                    self._inject_fake_status(sn, {"Cmd": "17"})
-                elif payload == "Holiday":
-                    import datetime
-                    future_date = (datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
-                    print(f"[CMD] Setting Holiday Mode until {future_date} for {sn}...")
-                    self.request("POST", "/holiday", serial=sn, json={"end_date": future_date})
-                    self._inject_fake_status(sn, {"Cmd": "65"})
-                elif payload == "Off":
-                    print(f"[CMD] Turning Boiler OFF for {sn}...")
-                    resp = self.request("POST", "/off", serial=sn, headers={"Content-Type": "text/plain"}, data="")
-                    self._inject_fake_status(sn, {"Cmd": "16"})
-                    if resp:
-                        print(f"[SUCCESS] Boiler {sn} is now OFF: {resp.text}")
+                if payload == "Holiday":
+                    until = (datetime.datetime.now() + datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+                    print(f"[CMD] Holiday until {until}")
+                cmd = {
+                    "Manual": ("/manual", {"json": {"T_SetPoint": current_fav}}, {"Cmd": "9", "T_SetPoint": str(current_fav)}),
+                    "Eco": ("/eco", plain, {"Cmd": "3"}),
+                    "Auto": ("/auto", plain, {"Cmd": "17"}),
+                    "Holiday": ("/holiday", {"json": {"end_date": until}}, {"Cmd": "65"}) if payload == "Holiday" else None,
+                    "Off": ("/off", plain, {"Cmd": "16"}),
+                }.get(payload)
+                if cmd is None:
+                    print(f"[CMD] Unknown mode '{payload}' - ignored")
+                    return
+            else:
+                return
+
+            endpoint, kwargs, overrides = cmd
+            if self.command("POST", endpoint, sn, **kwargs):
+                print(f"[CMD] OK: {endpoint} for {sn}")
+                if "TEMP" in msg.topic:
+                    device_config["last_setpoint"] = int(overrides["T_SetPoint"])
+                    self.config['devices'][sn] = device_config
+                self._inject_fake_status(sn, overrides)
+            else:
+                self.wake.set()  # re-poll now so HA drops the optimistic value
             self._save_config()
         except Exception as e:
             print(f"MQTT Cmd Error: {e}")
@@ -315,6 +364,7 @@ class MyThermowattBridge:
         """Immediately updates HA state to prevent flipping while cloud syncs"""
         try:
             r = self.request("GET", "/status", serial=serial)
+            r.raise_for_status()
             status = r.json()
             mqtt_status = status.get('result', {})
             for k, v in overrides.items():
@@ -341,6 +391,10 @@ class MyThermowattBridge:
                     # Heating is active if bit 0 is set (matches manufacturer's app logic)
                     status_data['result']['heating'] = (water_heater_sts & 1) != 0
                     self._update_energy(serial, status_data['result']['heating'])
+                    cmd = str(status_data['result'].get('Cmd', ''))
+                    if cmd not in KNOWN_CMDS and cmd not in self.unknown_cmds:
+                        self.unknown_cmds.add(cmd)
+                        print(f"⚠️  Unknown mode code Cmd={cmd} for {serial} - HA keeps showing the last known mode")
                 
                 # Publish to MQTT with computed field
                 self.mqtt_client.publish(f"P/{serial}/STATUS", json.dumps(status_data), retain=True)

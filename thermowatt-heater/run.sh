@@ -2,8 +2,10 @@
 set -e
 
 
-EMAIL=$(bashio::config 'email')
-PASSWORD=$(bashio::config 'password')
+# Passed via the environment, not argv, so the password isn't visible in the process list
+export TW_EMAIL TW_PASSWORD
+TW_EMAIL="$(bashio::config 'email')"
+TW_PASSWORD="$(bashio::config 'password')"
 export POLL_INTERVAL="$(bashio::config 'poll_interval')"
 export ELEMENT_WATTS="$(bashio::config 'element_watts')"
 
@@ -17,6 +19,6 @@ MQTT_PORT="$(bashio::services mqtt "port")"
 MQTT_USER="$(bashio::services mqtt "username")"
 MQTT_PASSWORD="$(bashio::services mqtt "password")"
 
-bashio::log.info "Starting Thermowatt Bridge for $EMAIL..."
+bashio::log.info "Starting Thermowatt Bridge for $TW_EMAIL..."
 
-python3 -u /thermowatt_bridge.py "$EMAIL" "$PASSWORD"
+exec python3 -u /thermowatt_bridge.py

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-05
+
+### Security
+
+- TLS certificates of the Thermowatt API are verified again (was `verify=False`, exposing the login and tokens to anyone on the network path)
+- Account password is passed to the bridge via the environment instead of the command line
+- Removed the unused AWS IoT client certificate/key from the repository and image
+
+### Added
+
+- `Problem` diagnostic binary sensor: on when the heater reports error codes (codes as attributes)
+
+### Fixed
+
+- Commands check the cloud's reply: a rejected or failed command no longer shows as done in HA (it re-polls instead)
+- Polling and commands no longer use the shared HTTP session at the same time (lock)
+- HTTP requests time out after 30 s instead of possibly hanging forever
+- "API requests today" survives restarts and resets at local midnight (was UTC midnight)
+- Unknown mode codes are no longer shown as `Off`; they are logged instead
+
+### Removed
+
+- Upstream's `mirror-to-beta` workflow (not applicable to this fork)
+
+---
+
 ## [1.3.0] - 2026-01-27
 
 ### Removed

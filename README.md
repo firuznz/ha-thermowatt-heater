@@ -2,19 +2,34 @@
 
 This add-on allows you to integrate Thermowatt-based smart water heaters into Home Assistant using MQTT. It bridges the gap between the Thermowatt cloud and your local Home Assistant instance.
 
-[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fwaterheater-dev%2Fha-thermowatt-heater)
+> **This is a fork** of [waterheater-dev/ha-thermowatt-heater](https://github.com/waterheater-dev/ha-thermowatt-heater)
+> by Waterheater Dev, who did the original work of reverse-engineering the Thermowatt cloud API.
+> This fork adds power/energy and tank temperature sensors, a `Problem` sensor, a Refresh button,
+> availability, verified TLS and safer command handling. See [CHANGELOG.md](CHANGELOG.md) (1.4.0 onwards).
+
+## Supported water heaters
+
+Any water heater with a Thermowatt smart controller that you control with the **MyThermowatt** app, including:
+
+- **Thermann Smart Electric** (Australia)
+- Ariston / Thermowatt smart electric water heaters
+
+If your heater works with the MyThermowatt app, it should work with this add-on.
+
+[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Ffiruznz%2Fha-thermowatt-heater)
 
 ## Features
 
 - **Real-time Monitoring**: Track current water temperature (`T_Avg`).
 - **Full Control**: Set target temperatures and toggle between Manual/Auto modes.
 - **MQTT Discovery**: Automatically creates a "Water Heater" device in Home Assistant.
-- **Diagnostic Sensors**: Monitor errors and system status.
+- **Diagnostic Sensors**: Monitor errors (`Problem` sensor) and system status.
+- **Power & Energy**: Estimated from the heating element's rating, ready for the Energy dashboard.
 
 ## Installation
 
 1. Prerequisite: Install and start Mosquitto MQTT broker within Home Assistant.
-2. Click the **Add Repository** button above, or manually add `https://github.com/waterheater-dev/ha-thermowatt-heater` to your Home Assistant Add-on Store.
+2. Click the **Add Repository** button above, or manually add `https://github.com/firuznz/ha-thermowatt-heater` to your Home Assistant Add-on Store.
 3. Install the **Thermowatt Smart Boiler** add-on.
 4. Configure your Thermowatt account credentials in the **Configuration** tab.
 5. Start the add-on.
@@ -22,8 +37,10 @@ This add-on allows you to integrate Thermowatt-based smart water heaters into Ho
 ## Configuration
 
 ```yaml
-email: "your-email@example.com"
+email: "your-email@example.com"     # your MyThermowatt app login
 password: "your-password"
+poll_interval: 300                  # seconds (60-3600); the cloud has a daily request limit
+element_watts: 3000                 # heating element rating, for the power/energy estimate
 ```
 
 ## Dashboard
@@ -51,7 +68,7 @@ OK: Step 4 - Logged in to Thermowatt backend.
 OK: Step 5 - Found 1 thermostats.
 🌉 Bridge active for: Home (3012340231805353)
 OK: Step 6 - Booted successfully.
-OK: Step 7 - Starting polling loop (interval: 20s).
+OK: Step 7 - Starting polling loop (interval: 300s).
 [STATUS] Polled 16 times, got 16 x 200, 0 errors
 [STATUS] Polled 15 times, got 15 x 200, 0 errors
 [STATUS] Polled 15 times, got 15 x 200, 0 errors
@@ -69,6 +86,13 @@ OK: Step 7 - Starting polling loop (interval: 20s).
 - **Mosquitto MQTT Version:** 6.5.2
 - **MyThermowatt App Version:** 3.14
 
+- **Thermann Smart Electric** (Australia), add-on 1.5.0:
+  - _Installation method:_ Home Assistant OS
+  - _Core:_ 2026.10.3
+  - _Supervisor:_ 2026.12.0
+  - _Operating System:_ 18.3
+  - _Mosquitto MQTT Version:_ 7.1.3
+
 Tip: Help others by adding your version here, if it works.
 
 ---
@@ -77,8 +101,8 @@ _Disclaimer: This project is not affiliated with or endorsed by Thermowatt or Ar
 
 ---
 
-### Support my work
+### Support the original author
 
-If this add-on saved you some frustration or made your home a bit smarter or helped someone avoid a cold shower, feel free to [buy me a beer on Ko-fi!](https://ko-fi.com/thermohacker)
+This add-on is built on Waterheater Dev's work. If it saved you some frustration or made your home a bit smarter or helped someone avoid a cold shower, feel free to [buy me a beer on Ko-fi!](https://ko-fi.com/thermohacker)
 
 [![support](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/thermohacker)
