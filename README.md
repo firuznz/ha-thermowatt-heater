@@ -25,6 +25,7 @@ If your heater works with the MyThermowatt app, it should work with this add-on.
 - **MQTT Discovery**: Automatically creates a "Water Heater" device in Home Assistant.
 - **Diagnostic Sensors**: Monitor errors (`Problem` sensor) and system status.
 - **Power & Energy**: Estimated from the heating element's rating, ready for the Energy dashboard.
+- **Antibacterial cycle**: Shows when the heater runs its anti-legionella (high temperature) cycle.
 
 ## Installation
 

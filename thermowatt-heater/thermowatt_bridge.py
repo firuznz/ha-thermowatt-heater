@@ -179,7 +179,8 @@ class MyThermowattBridge:
         topic = f"homeassistant/water_heater/{serial}/config"
         payload = {
             "unique_id": f"thermowatt_{serial}_v314",
-            "name": f"Boiler {name}",
+            # name None: the entity takes the device name, e.g. "Hot Water"
+            "name": None,
             "temp_unit": "C", 
             "min_temp": 50,
             "max_temp": 70,
@@ -214,7 +215,7 @@ class MyThermowattBridge:
         heating_topic = f"homeassistant/binary_sensor/{serial}/heating/config"
         heating_payload = {
             "unique_id": f"thermowatt_{serial}_heating",
-            "name": f"Boiler {name} Heating",
+            "name": "Heating",
             "state_topic": f"P/{serial}/STATUS",
             "value_template": "{{ 'true' if (value_json.result.WaterHeaterSts | int(0)) % 2 == 1 else 'false' }}",
             "device_class": "heat",
@@ -235,19 +236,23 @@ class MyThermowattBridge:
         device = {"identifiers": [f"tw_{serial}"], "manufacturer": "Thermowatt", "name": name}
         bridge_topic = f"P/{serial}/BRIDGE"
         sensors = {
-            "power": {"name": f"Boiler {name} Power", "state_topic": bridge_topic,
+            "power": {"name": "Power", "state_topic": bridge_topic,
                       "value_template": "{{ value_json.power_w }}", "unit_of_measurement": "W",
                       "device_class": "power", "state_class": "measurement"},
-            "energy": {"name": f"Boiler {name} Energy", "state_topic": bridge_topic,
+            "energy": {"name": "Energy", "state_topic": bridge_topic,
                        "value_template": "{{ value_json.energy_kwh }}", "unit_of_measurement": "kWh",
                        "device_class": "energy", "state_class": "total_increasing",
                        "suggested_display_precision": 2},
-            "tank_temperature": {"name": f"Boiler {name} Tank temperature", "state_topic": f"P/{serial}/STATUS",
+            "tank_temperature": {"name": "Tank temperature", "state_topic": f"P/{serial}/STATUS",
                        "value_template": "{{ value_json.result.T_Avg | float(0) }}", "unit_of_measurement": "°C",
                        "device_class": "temperature", "state_class": "measurement"},
-            "api_requests_today": {"name": f"Boiler {name} API requests today", "state_topic": bridge_topic,
+            "api_requests_today": {"name": "API requests today", "state_topic": bridge_topic,
                        "value_template": "{{ value_json.requests_today }}", "state_class": "total_increasing",
                        "entity_category": "diagnostic", "icon": "mdi:cloud-sync"},
+            # Raw WaterHeaterSts bit field, to help decode bits we don't know yet (e.g. 64)
+            "status_code": {"name": "Status code", "state_topic": f"P/{serial}/STATUS",
+                       "value_template": "{{ value_json.result.WaterHeaterSts | int(0) }}",
+                       "entity_category": "diagnostic", "icon": "mdi:numeric"},
         }
         for key, cfg in sensors.items():
             cfg.update({"unique_id": f"thermowatt_{serial}_{key}", "device": device})
@@ -255,7 +260,7 @@ class MyThermowattBridge:
                 cfg["availability_topic"] = AVAIL_TOPIC
             self.mqtt_client.publish(f"homeassistant/sensor/{serial}/{key}/config", json.dumps(cfg), retain=True)
         # On when the heater reports any error code; the codes are its attributes
-        problem = {"name": f"Boiler {name} Problem", "unique_id": f"thermowatt_{serial}_problem",
+        problem = {"name": "Problem", "unique_id": f"thermowatt_{serial}_problem",
                    "state_topic": f"P/{serial}/STATUS", "device_class": "problem",
                    "value_template": "{{ 'ON' if (value_json.result.VolatileErrors | int(0)) != 0 "
                                      "or (value_json.result.NonVolatileErrors | int(0)) != 0 else 'OFF' }}",
@@ -264,7 +269,15 @@ class MyThermowattBridge:
                                                "'non_volatile_errors': value_json.result.NonVolatileErrors} | tojson }}",
                    "availability_topic": AVAIL_TOPIC, "entity_category": "diagnostic", "device": device}
         self.mqtt_client.publish(f"homeassistant/binary_sensor/{serial}/problem/config", json.dumps(problem), retain=True)
-        button = {"name": f"Boiler {name} Refresh", "unique_id": f"thermowatt_{serial}_refresh",
+        # Anti-legionella (antibacterial) cycle: bit 3 (8) of WaterHeaterSts. Seen as 41 = 32 + 8 + 1
+        # while the tank was taken to ~67 C for about 2 h; normal heating is 33. Jinja has no
+        # bitwise operators, hence // and %.
+        antibac = {"name": "Antibacterial cycle", "unique_id": f"thermowatt_{serial}_antibacterial",
+                   "state_topic": f"P/{serial}/STATUS", "icon": "mdi:bacteria-outline",
+                   "value_template": "{{ 'ON' if (value_json.result.WaterHeaterSts | int(0)) // 8 % 2 == 1 else 'OFF' }}",
+                   "availability_topic": AVAIL_TOPIC, "device": device}
+        self.mqtt_client.publish(f"homeassistant/binary_sensor/{serial}/antibacterial/config", json.dumps(antibac), retain=True)
+        button = {"name": "Refresh", "unique_id": f"thermowatt_{serial}_refresh",
                   "command_topic": f"P/{serial}/CMD/REFRESH", "payload_press": "PRESS",
                   "icon": "mdi:refresh", "device": device}
         self.mqtt_client.publish(f"homeassistant/button/{serial}/refresh/config", json.dumps(button), retain=True)

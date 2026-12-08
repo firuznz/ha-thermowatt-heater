@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-08
+
+### Added
+
+- `Antibacterial cycle` binary sensor: on while the heater runs its anti-legionella cycle
+  (bit 8 of `WaterHeaterSts`; seen as 41 while the tank is taken to ~67 °C for about 2 h)
+- `Status code` diagnostic sensor: the raw `WaterHeaterSts` value, to help decode other bits
+
+### Changed
+
+- Entity names no longer repeat the device name: "Hot Water Heating" instead of
+  "water heater Boiler water heater Heating". The water heater entity takes the device name.
+  Existing entity IDs are kept (same unique IDs); rename them in HA if you like.
+
+---
+
 ## [1.5.0] - 2026-12-05
 
 ### Security
